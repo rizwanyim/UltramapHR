@@ -159,16 +159,21 @@ const LeaveRequest = ({ userId, onClose }) => {
   </PortalDialog>;
 };
 
+const localDateKey = date =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+
+const isLeaveWorkday = date =>
+  date.getDay() !== 0 && !JOHOR_HOLIDAYS.some(holiday => holiday.date === localDateKey(date));
+
+const timesheetMonthKey = date => date.toLocaleDateString('ms-MY', { month: 'short', year: 'numeric' }).toUpperCase();
+
 const calculateLeaveDuration = (startDate, endDate) => {
   if (!startDate || !endDate) return 0;
   let count = 0;
   let current = new Date(startDate);
   const end = new Date(endDate);
   while (current <= end) {
-    const dateStr = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, '0')}-${String(current.getDate()).padStart(2, '0')}`;
-    const isSunday = current.getDay() === 0;
-    const isHoliday = JOHOR_HOLIDAYS.some(h => h.date === dateStr);
-    if (!isSunday && !isHoliday) count++;
+    if (isLeaveWorkday(current)) count++;
     current.setDate(current.getDate() + 1);
   }
   return count;
@@ -248,11 +253,15 @@ const PayslipDesign = ({ data, user }) => {
   );
 };
 
-const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, attendance, setAttendance, tsStatus, updateTimesheetStatus, isAdminView }) => {
+const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, attendance, leaves, setAttendance, tsStatus, updateTimesheetStatus, isAdminView }) => {
   const [swipeIndex, setSwipeIndex] = useState(0);
   const [isRemarkModalOpen, setIsRemarkModalOpen] = useState(false);
   const [selectedDayInfo, setSelectedDayInfo] = useState(null);
   const [tempRemark, setTempRemark] = useState("");
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [reviewNote, setReviewNote] = useState('');
+  const [savingStatus, setSavingStatus] = useState(false);
   const displayDate = new Date(currentDate.getFullYear(), currentDate.getMonth() + swipeIndex, 1);
   const displayYear = displayDate.getFullYear();
   const displayMonth = displayDate.getMonth();
@@ -262,6 +271,28 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
   const effectiveCutoff = customSubmissionDate || lastDayOfDispMonth;
   const isSubmissionOpen = (swipeIndex === 0 && currentDate.getDate() >= effectiveCutoff);
   const isPastCutoff = customSubmissionDate !== null && currentDate.getDate() >= customSubmissionDate;
+  const isReturned = tsStatus.status === 'Rejected' && Boolean(tsStatus.reviewNote);
+  const approvedLeaves = leaves.filter(leave => leave.userId === targetUserId && leave.status === 'Approved');
+  const leaveForDate = date => {
+    if (!isLeaveWorkday(date)) return false;
+    const key = localDateKey(date);
+    return approvedLeaves.some(leave => leave.startDate <= key && key <= leave.endDate);
+  };
+  const recordedDates = new Set(attendance.filter(entry =>
+    entry.userId === targetUserId && entry.type === 'site'
+  ).map(entry => entry.date));
+
+  const saveReviewStatus = async status => {
+    setSavingStatus(true);
+    try {
+      if (!(await updateTimesheetStatus(targetUserId, status, reviewNote.trim()))) return;
+      setReviewOpen(false);
+      setReturnOpen(false);
+      setReviewNote('');
+    } finally {
+      setSavingStatus(false);
+    }
+  };
 
   const handleToggle = (day) => {
     const dateStr = `${displayYear}-${String(displayMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
@@ -276,7 +307,7 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
         return; 
     }
 
-    let isLocked = (isPastCutoff && day <= customSubmissionDate) || (tsStatus.status === 'Submitted' || tsStatus.status === 'Approved');
+    const isLocked = (!isReturned && isPastCutoff && day <= customSubmissionDate) || (tsStatus.status === 'Submitted' || tsStatus.status === 'Approved');
     if (isLocked) { alert("Tarikh ini dikunci."); return; }
     
     if (holidayInfo) {
@@ -299,11 +330,17 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
   };
 
   const dayArray = Array.from({ length: lastDayOfDispMonth }, (_, i) => i + 1);
+  const monthDates = dayArray.map(day => new Date(displayYear, displayMonth, day));
+  const leaveDays = monthDates.filter(leaveForDate);
+  const conflicts = leaveDays.filter(date => recordedDates.has(localDateKey(date)));
+  const missingDays = monthDates.filter(date =>
+    localDateKey(date) <= localDateKey(currentDate) &&
+    isLeaveWorkday(date) && !leaveForDate(date) && !recordedDates.has(localDateKey(date))
+  );
+  const recordedWorkDays = monthDates.filter(date => recordedDates.has(localDateKey(date)));
+  const dayList = dates => dates.map(date => date.getDate()).join(', ');
+
   const emptySlots = Array.from({ length: new Date(displayYear, displayMonth, 1).getDay() });
-  const displayCount = attendance.filter(a => {
-      const d = new Date(a.date);
-      return a.userId === targetUserId && d.getMonth() === displayMonth && d.getFullYear() === displayYear;
-  }).length;
   const currentMonthHolidays = JOHOR_HOLIDAYS.filter(h => {
     const hd = new Date(h.date);
     return hd.getMonth() === displayMonth && hd.getFullYear() === displayYear;
@@ -313,7 +350,7 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
     <Card className="p-6 relative shadow-sm border border-slate-200">
       <div className="hr-calendar-top">
         <div><h3>{displayDate.toLocaleDateString('ms-MY', { month: 'long', year: 'numeric' })}</h3>
-          {swipeIndex === 0 && <Badge status={tsStatus.status} />}
+          {swipeIndex === 0 && (isReturned ? <span className="text-sm font-semibold text-amber-800">Perlu pembetulan</span> : <Badge status={tsStatus.status} />)}
         </div>
         <div className="hr-calendar-controls">
           <button type="button" aria-label="Bulan sebelumnya" disabled={swipeIndex <= -6} onClick={() => setSwipeIndex(prev => Math.max(-6, prev - 1))}><ChevronLeft size={20} /></button>
@@ -322,10 +359,17 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
         </div>
       </div>
       <div className="hr-calendar-stats">
-        <span><Calendar size={17} /> <strong>{displayCount} hari</strong> direkod</span>
+        <span><Calendar size={17} /> <strong>{recordedWorkDays.length} hari</strong> direkod</span>
+        <span><Calendar size={17} /> <strong>{leaveDays.length} hari</strong> cuti diluluskan</span>
         {swipeIndex === 0 && <span><Lock size={16} /> Tarikh akhir <strong>{effectiveCutoff} hb</strong></span>}
       </div>
-      {tsStatus.status === 'Approved' && tsStatus.approvedBy && (
+      {swipeIndex === 0 && isReturned && (
+        <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+          <strong className="block">Dipulangkan untuk pembetulan</strong>
+          <span className="break-words whitespace-pre-wrap">{tsStatus.reviewNote}</span>
+        </p>
+      )}
+      {swipeIndex === 0 && tsStatus.status === 'Approved' && tsStatus.approvedBy && (
           <div className="mb-2 flex justify-end">
               <span className="text-[10px] bg-emerald-50 text-emerald-700 px-2 py-1 rounded flex items-center gap-1 font-sans uppercase tracking-widest">
                   <ShieldCheck size={10} /> Disahkan oleh: <b>{tsStatus.approvedBy}</b>
@@ -340,18 +384,19 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
             {emptySlots.map((_, i) => <div key={`e-${i}`}></div>)}
             {dayArray.map(day => {
                 const dateStr = `${displayYear}-${String(displayMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-                const entry = attendance.find(a => a.date === dateStr && a.userId === targetUserId && a.type === 'site');
-                const isSite = !!entry;
+                const isSite = recordedDates.has(dateStr);
                 const holidayInfo = JOHOR_HOLIDAYS.find(h => h.date === dateStr);
                 const isHoliday = !!holidayInfo;
                 const isSunday = new Date(displayYear, displayMonth, day).getDay() === 0;
                 const isToday = swipeIndex === 0 && day === currentDate.getDate();
+                const isApprovedLeave = leaveForDate(new Date(displayYear, displayMonth, day));
                 return <button key={dateStr} type="button" onClick={() => handleToggle(day)}
-                    className={`hr-day ${isHoliday ? 'hr-holiday' : ''} ${isSunday ? 'hr-sunday' : ''} ${isToday ? 'hr-today' : ''}`}
+                    className={`hr-day ${isHoliday ? 'hr-holiday' : ''} ${isSunday ? 'hr-sunday' : ''} ${isToday ? 'hr-today' : ''} ${isApprovedLeave ? 'hr-approved-leave' : ''}`}
                     aria-current={isToday ? 'date' : undefined}
-                    aria-label={`${dateStr}${isHoliday ? `, ${holidayInfo.name}` : ''}${isSite ? ', kerja direkod' : ''}`}
+                    aria-label={`${dateStr}${isHoliday ? `, ${holidayInfo.name}` : ''}${isSite ? ', kerja direkod' : ''}${isApprovedLeave ? ', cuti diluluskan' : ''}`}
                     title={holidayInfo?.name}>
                     <strong>{day}</strong>
+                    {isApprovedLeave && <span className="hr-approved-leave-label">Cuti</span>}
                     {isHoliday && <span className="hr-holiday-label">Cuti</span>}
                     {isSite && <span className="hr-site-label"><ClipboardList size={13} aria-hidden="true" /> <span>Site</span></span>}
                 </button>;
@@ -371,14 +416,40 @@ const TimesheetWidget = ({ targetUserId, currentDate, customSubmissionDate, atte
             {!isAdminView && (tsStatus.status === 'Draft' || tsStatus.status === 'Rejected') && swipeIndex === 0 && (
                 <button 
                   disabled={!isSubmissionOpen}
-                  onClick={() => updateTimesheetStatus(targetUserId, 'Submitted')} 
+                  onClick={() => setReviewOpen(true)} 
                   className={`px-4 py-2 rounded font-bold text-xs shadow-lg uppercase tracking-widest transition-all ${isSubmissionOpen ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200' : 'bg-slate-200 text-slate-400 cursor-not-allowed'}`}
                 >
-                    {isSubmissionOpen ? "Hantar untuk Semakan" : `Hantar (${effectiveCutoff} hb)`}
+                    {isSubmissionOpen ? "Semak sebelum hantar" : `Hantar (${effectiveCutoff} hb)`}
                 </button>
             )}
         </div>
       </div>
+      {isAdminView && swipeIndex === 0 && tsStatus.status === 'Submitted' && (
+        <div className="mt-3">
+          {conflicts.length > 0 && <p className="mb-2 text-sm text-amber-900">Rekod kerja bertindih dengan cuti pada {dayList(conflicts)} hb.</p>}
+          <button type="button" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-900" onClick={() => setReturnOpen(true)}>Pulangkan untuk pembetulan</button>
+        </div>
+      )}
+      {reviewOpen && (
+        <PortalDialog title="Semak sebelum hantar" onClose={() => { if (!savingStatus) setReviewOpen(false); }}>
+          <div className="space-y-3 text-sm">
+            <p><strong>{recordedWorkDays.length} hari</strong> kerja direkod · <strong>{leaveDays.length} hari</strong> cuti diluluskan</p>
+            {conflicts.length > 0 && <p className="rounded-lg bg-amber-50 p-3 text-amber-900"><strong>Kerja bertindih dengan cuti</strong> · {dayList(conflicts)} hb</p>}
+            {missingDays.length > 0 && <p className="rounded-lg bg-slate-100 p-3"><strong>Tarikh tanpa rekod kerja atau cuti</strong> · {dayList(missingDays)} hb. Semak tarikh yang sepatutnya ada rekod.</p>}
+            <button type="button" className="hr-primary" disabled={savingStatus || !isSubmissionOpen} onClick={() => saveReviewStatus('Submitted')}>{savingStatus ? 'Sedang menghantar…' : 'Sahkan dan hantar'}</button>
+          </div>
+        </PortalDialog>
+      )}
+      {returnOpen && (
+        <PortalDialog title="Pulangkan timesheet" onClose={() => { if (!savingStatus) setReturnOpen(false); }}>
+          <form onSubmit={event => { event.preventDefault(); if (!savingStatus && tsStatus.status === 'Submitted' && reviewNote.trim()) saveReviewStatus('Rejected'); }}>
+            <label className="block text-sm font-semibold">Sebab pembetulan
+              <textarea className="mt-2 w-full p-3" rows={3} required maxLength={500} value={reviewNote} onChange={event => setReviewNote(event.target.value)} />
+            </label>
+            <button type="submit" className="hr-primary" disabled={savingStatus || !reviewNote.trim() || tsStatus.status !== 'Submitted'}>{savingStatus ? 'Sedang menyimpan…' : 'Pulangkan kepada staf'}</button>
+          </form>
+        </PortalDialog>
+      )}
       {isRemarkModalOpen && (
           <PortalDialog title="Nota kehadiran" drawer onClose={() => setIsRemarkModalOpen(false)}>
                   <p className="mb-4">{selectedDayInfo?.day} {getMonthStr(displayDate)}</p>
@@ -717,6 +788,8 @@ const HR_THEME = `
 .hr-day.hr-today { border: 2px solid var(--accent); }
 .hr-holiday-label, .hr-site-label { font-size: .75rem; font-weight: 700; }
 .hr-holiday-label { color: #774400; }
+.hr-day.hr-approved-leave { background: #eee9fb; }
+.hr-day .hr-approved-leave-label { font-size: .72rem; font-weight: 700; color: #593682; }
 .hr-site-label { display: flex; align-items: center; gap: 3px; color: #00594d; background: #d9f3e5; border-radius: 5px; padding: 1px 4px; }
 .hr-calendar-footer p { color: var(--muted); font-size: .875rem; }
 .hr-leave-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; }
@@ -768,7 +841,7 @@ const HR_THEME = `
     gap: 8px;
     padding: 8px 12px;
   }
-  .hr-sidebar .hr-brand { grid-area: 1 / 1; justify-self: start; width: min(47vw, 135px); padding: 0; }
+  .hr-sidebar .hr-brand { grid-area: 1 / 1; justify-self: start; width: min(47vw, 165px); padding: 0; }
   .hr-sidebar nav { grid-column: 1 / -1; }
   .hr-signout {
     grid-area: 1 / 2;
@@ -805,6 +878,7 @@ const HR_THEME = `
 const HrBrand = () => (
   <div className="hr-brand">
     <div className="hr-brand-logo"><UltramapLogo white className="hr-logo-image" /></div>
+    <small>Portal HR</small>
   </div>
 );
 
@@ -916,12 +990,27 @@ export default function App() {
     }
   };
 
-  const updateTimesheetStatusDB = async (userId, status) => {
-      const today = new Date();
-      const mStr = (today.getDate() <= 5 ? new Date(today.getFullYear(), today.getMonth() - 1, 1) : today).toLocaleDateString('ms-MY', { month: 'short', year: 'numeric' }).toUpperCase();
-      const existing = timesheets.find(t => t.userId === userId && t.month === mStr);
-      if (existing) { await updateDoc(doc(db, "timesheets", existing.id), { status, approvedBy: status === 'Approved' ? currentUser.nickname : null }); } 
-      else { await addDoc(collection(db, "timesheets"), { userId, month: mStr, status, approvedBy: status === 'Approved' ? currentUser.nickname : null }); }
+  const updateTimesheetStatusDB = async (userId, status, note = '') => {
+    const month = timesheetMonthKey(currentDate);
+    const existing = timesheets.find(t => t.userId === userId && t.month === month);
+    const canReview = currentUser.role !== 'staff';
+    if (status === 'Submitted' && (userId !== currentUser.id || (existing && !['Draft', 'Rejected'].includes(existing.status)))) return false;
+    if (status !== 'Submitted' && !canReview) return false;
+    if (status === 'Rejected' && (existing?.status !== 'Submitted' || !note)) return false;
+    if (status === 'Approved' && existing?.status === 'Rejected' && existing.reviewNote) return false;
+    const fields = {
+      status,
+      approvedBy: status === 'Approved' ? currentUser.nickname : null,
+      ...(status === 'Rejected' ? { reviewNote: note } : existing?.reviewNote ? { reviewNote: null } : {}),
+    };
+    try {
+      if (existing) await updateDoc(doc(db, "timesheets", existing.id), fields);
+      else await addDoc(collection(db, "timesheets"), { userId, month, ...fields });
+      return true;
+    } catch {
+      alert("Status timesheet gagal disimpan. Cuba lagi.");
+      return false;
+    }
   };
 
   const getRemainingLeave = (uid) => {
@@ -1040,7 +1129,7 @@ export default function App() {
   );
 
   const isAdmin = currentUser.role !== 'staff';
-  const portalTitle = isAdmin ? 'Panel Admin' : 'Portal Staff';
+  const portalTitle = isAdmin ? 'Panel Admin' : 'Portal Pekerja';
   const monthLabel = currentDate.toLocaleDateString('ms-MY', { month: 'long', year: 'numeric' });
   const activeUser = users.find(user => user.id === currentUser.id) || currentUser;
   const monthStatus = userId => timesheets.find(t => t.userId === userId && t.month === currentDate.toLocaleDateString('ms-MY', { month: 'short', year: 'numeric' }).toUpperCase()) || { status: 'Draft' };
@@ -1077,7 +1166,7 @@ export default function App() {
             <span>{portalTitle}</span>
             <div className="hr-profile">
               <StaffAvatar user={activeUser} />
-              <div><strong>{currentUser.name}</strong><small>{currentUser.role === 'manager' ? 'Manager' : currentUser.role === 'super_admin' ? 'Super Admin' : 'Operation'}</small></div>
+              <div><strong>{currentUser.name}</strong><small>{currentUser.role === 'manager' ? 'Manager' : currentUser.role === 'super_admin' ? 'Super Admin' : 'Pekerja'}</small></div>
             </div>
           </header>
         <main className="hr-main">
@@ -1140,7 +1229,7 @@ export default function App() {
                                                     <th className="p-2 text-[10px]">Nama</th>
                                                     <th className="p-2 text-[10px]">Basic</th>
                                                     <th className="p-2 text-[10px]">Elaun</th>
-                                                    <th className="p-2 text-[10px]">Lindung 24Jam</th>
+                                                    <th className="p-2 text-[10px]">Lindung 24J (Bulan Ini)</th>
                                                     <th className="p-2 text-[10px] text-center">Cuti</th>
                                                     <th className="p-2 text-[10px]">Edit</th>
                                                 </tr>
@@ -1167,7 +1256,7 @@ export default function App() {
                                 </section>
                             )}
                             {!isAdmin && page === 'hr-attendance' && (
-                                <section id="hr-attendance"><TimesheetWidget targetUserId={currentUser.id} currentDate={currentDate} customSubmissionDate={settings.customSubmissionDate} attendance={attendance} setAttendance={(dateStr, userId, type, shouldDelete, remark) => { const existing = attendance.find(a => a.date === dateStr && a.userId === userId); if (shouldDelete && existing) deleteDoc(doc(db, "attendance", existing.id)); else if (existing) updateDoc(doc(db, "attendance", existing.id), { remark }); else addDoc(collection(db, "attendance"), { date: dateStr, userId, type, remark }); }} tsStatus={timesheets.find(t => t.userId === currentUser.id && t.month === currentDate.toLocaleDateString('ms-MY', { month: 'short', year: 'numeric' }).toUpperCase()) || { status: 'Draft' }} updateTimesheetStatus={updateTimesheetStatusDB} isAdminView={false} /></section>
+                                <section id="hr-attendance"><TimesheetWidget targetUserId={currentUser.id} currentDate={currentDate} customSubmissionDate={settings.customSubmissionDate} attendance={attendance} leaves={leaves} setAttendance={(dateStr, userId, type, shouldDelete, remark) => { const existing = attendance.find(a => a.date === dateStr && a.userId === userId); if (shouldDelete && existing) deleteDoc(doc(db, "attendance", existing.id)); else if (existing) updateDoc(doc(db, "attendance", existing.id), { remark }); else addDoc(collection(db, "attendance"), { date: dateStr, userId, type, remark }); }} tsStatus={timesheets.find(t => t.userId === currentUser.id && t.month === currentDate.toLocaleDateString('ms-MY', { month: 'short', year: 'numeric' }).toUpperCase()) || { status: 'Draft' }} updateTimesheetStatus={updateTimesheetStatusDB} isAdminView={false} /></section>
                             )}
                             {page === 'hr-leave' && <section id="hr-leave" className="hr-stack">
                               <div className="hr-leave-toolbar">
@@ -1198,16 +1287,17 @@ export default function App() {
                             </section>}
                         {isAdmin && page === 'hr-attendance' && (
                                     <section id="hr-attendance"><h3 className="font-bold text-lg text-slate-700 mb-4 uppercase tracking-widest text-sm">Panel Timesheet Staff</h3><div className="space-y-4">{users.filter(u => u.role === 'staff').map(staff => {
-                                        const ts = timesheets.find(t => t.userId === staff.id && t.month === currentDate.toLocaleDateString('ms-MY', { month: 'short', year: 'numeric' }).toUpperCase()) || { status: 'Draft' };
-                                        return (<Card key={staff.id} className="p-4 shadow-sm"><div className="flex justify-between items-center mb-2"><div className="hr-person"><StaffAvatar user={staff} /><strong>{staff.name}</strong></div><Badge status={ts.status} /></div>{showAdminTimesheet === staff.id ? (
+                                        const ts = timesheets.find(t => t.userId === staff.id && t.month === timesheetMonthKey(currentDate)) || { status: 'Draft' };
+                                        const awaitingCorrection = ts.status === 'Rejected' && Boolean(ts.reviewNote);
+                                        return (<Card key={staff.id} className="p-4 shadow-sm"><div className="flex justify-between items-center mb-2"><div className="hr-person"><StaffAvatar user={staff} /><strong>{staff.name}</strong></div>{awaitingCorrection ? <span className="text-sm text-amber-800">Menunggu pembetulan</span> : <Badge status={ts.status} />}</div>{showAdminTimesheet === staff.id ? (
                                             <div className="mt-2 space-y-2">
-                                                <TimesheetWidget targetUserId={staff.id} currentDate={currentDate} customSubmissionDate={settings.customSubmissionDate} attendance={attendance} setAttendance={()=>{}} tsStatus={ts} updateTimesheetStatus={updateTimesheetStatusDB} isAdminView={true} />
+                                                <TimesheetWidget targetUserId={staff.id} currentDate={currentDate} customSubmissionDate={settings.customSubmissionDate} attendance={attendance} leaves={leaves} setAttendance={()=>{}} tsStatus={ts} updateTimesheetStatus={updateTimesheetStatusDB} isAdminView={true} />
                                                 <div className="flex gap-2">
                                                     <button onClick={() => setShowAdminTimesheet(false)} className="flex-1 text-xs text-red-500 font-bold py-2 bg-red-50 rounded uppercase hover:bg-red-100 transition-colors">Tutup</button>
                                                     {ts.status === 'Approved' ? (
                                                         <button onClick={() => updateTimesheetStatusDB(staff.id, 'Draft')} className="flex-1 text-xs text-white font-bold py-2 bg-orange-500 rounded uppercase shadow-sm hover:bg-orange-600 transition-colors">Buka Semula (Draft)</button>
                                                     ) : (
-                                                        <button disabled={!isCutoffReached} onClick={() => updateTimesheetStatusDB(staff.id, 'Approved')} className={`flex-1 text-xs text-white font-bold py-2 rounded uppercase shadow-sm transition-all ${isCutoffReached ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-slate-300 cursor-not-allowed'}`}>{isCutoffReached ? "Luluskan" : `Lulus (Hanya ${effectiveCutoff}hb)`}</button>
+                                                        <button disabled={!isCutoffReached || awaitingCorrection} onClick={() => updateTimesheetStatusDB(staff.id, 'Approved')} className={`flex-1 text-xs text-white font-bold py-2 rounded uppercase shadow-sm transition-all ${isCutoffReached && !awaitingCorrection ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-slate-300 cursor-not-allowed'}`}>{awaitingCorrection ? "Menunggu staf hantar semula" : isCutoffReached ? "Luluskan" : `Lulus (Hanya ${effectiveCutoff}hb)`}</button>
                                                     )}
                                                 </div>
                                             </div>
